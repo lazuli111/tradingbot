@@ -36,6 +36,10 @@ risk:
 
 live:
   poll_seconds: 30
+  reconcile_seconds: 120
+  # 先核对新版 USDC 风控进程成功写入心跳，再取消下面两行的注释
+  # guard_state: data/portfolio_guard_usdc.json
+  # guard_max_age_seconds: 720
   warmup_bars: 300
   db_path: data/usdc_basket.db
   equity_fraction: 0.111111  # 1/9：每个币用账户 USDC 权益的九分之一

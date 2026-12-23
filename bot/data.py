@@ -9,6 +9,7 @@ import ccxt
 import pandas as pd
 
 from .config import Config
+from .demo import require_demo_endpoints
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ def make_exchange(exchange_id: str, market: str, credentials: dict | None = None
     ex = getattr(ccxt, exchange_id)(params)
     if testnet:
         enable_testnet(ex)
+        require_demo_endpoints(ex, perp=market == "perp")
     return ex
 
 

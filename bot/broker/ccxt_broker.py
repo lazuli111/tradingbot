@@ -4,9 +4,12 @@ from __future__ import annotations
 import logging
 import math
 import time
+from dataclasses import replace
 
 import ccxt
 
+from ..demo import require_demo_endpoints
+from ..order_limits import MarketLimits
 from .base import Broker, BrokerStats, Fill, Position
 
 log = logging.getLogger(__name__)
@@ -45,6 +48,7 @@ class CcxtBroker(Broker):
                  testnet: bool):
         if not testnet:
             raise NotImplementedError("第一版不支持实盘交易，只能连接测试网 / 模拟盘")
+        require_demo_endpoints(ex, perp=is_perp)
         self.ex = ex
         self.symbol = symbol
         self.is_perp = is_perp
@@ -81,6 +85,15 @@ class CcxtBroker(Broker):
 
     def _exchange_position(self) -> dict | None:
         positions = [p for p in self.ex.fetch_positions([self.symbol]) if float(p.get("contracts") or 0)]
+        if len(positions) > 1:
+            raise ValueError(f"{self.symbol} 同时存在多条持仓，单仓策略无法安全接管")
+        if positions:
+            p = positions[0]
+            if (p.get("side") not in ("long", "short")
+                    or (p.get("symbol") and p["symbol"] != self.symbol)
+                    or not all(math.isfinite(float(p[k])) and float(p[k]) > 0
+                               for k in ("contracts", "entryPrice"))):
+                raise ValueError(f"{self.symbol} 交易所持仓数据异常")
         return positions[0] if positions else None
 
     def _signed_qty(self, p: dict | None) -> float:
@@ -98,14 +111,17 @@ class CcxtBroker(Broker):
         qty = float(p["contracts"]) * self.contract_size
         stop = tp = None
         entry_fee = funding = 0.0
+        opened_at = int(p.get("timestamp") or 0)
         if self.position and self.position.side == side:
             # keep locally tracked soft stops, and the entry fee / funding we already booked:
             # the exchange's position payload carries neither, and dropping entry_fee would
             # overstate the round-trip PnL by one side's commission.
             stop, tp = self.position.stop, self.position.take_profit
-            entry_fee, funding = self.position.entry_fee, self.position.funding
+            fraction = min(1., qty / self.position.qty)
+            entry_fee, funding = self.position.entry_fee * fraction, self.position.funding * fraction
+            opened_at = self.position.opened_at or opened_at
         self.position = Position(side=side, qty=qty, entry=float(p["entryPrice"]),
-                                 opened_at=int(p.get("timestamp") or 0),
+                                 opened_at=opened_at,
                                  entry_fee=entry_fee, funding=funding,
                                  margin=float(p.get("initialMargin") or 0),
                                  liq_price=float(p["liquidationPrice"]) if p.get("liquidationPrice") else None,
@@ -130,6 +146,13 @@ class CcxtBroker(Broker):
         log.warning("本地持仓与交易所不一致，以交易所为准：本地 %s，交易所 %s", _describe(before), _describe(after))
         if before is not None and (after is None or after.side != before.side):
             return self._closed_elsewhere(before, price, ts, "reconcile")
+        if before and after and after.qty < before.qty:
+            # Partial ADL or another exchange-side reduction. The actual exit price
+            # and commission must be obtained from the exchange's trade history.
+            removed = replace(before, qty=before.qty - after.qty,
+                              entry_fee=before.entry_fee - after.entry_fee,
+                              funding=before.funding - after.funding)
+            return self._closed_elsewhere(removed, price, ts, "reconcile_partial")
         return None
 
     def _resolve_spot_order(self) -> Fill | None:
@@ -152,6 +175,17 @@ class CcxtBroker(Broker):
 
     def equity(self, price: float) -> float:
         balance = self.ex.fetch_balance()
+        if self.is_perp and getattr(self.ex, "id", "").startswith("binance"):
+            # Binance account V3 marginBalance includes the unrealized PnL of ALL
+            # contracts settled in this asset, including this position. Count it once.
+            rows = (balance.get("info") or {}).get("assets", [])
+            asset = next((r for r in rows if r["asset"] == self.quote), None)
+            if asset is None or asset.get("marginBalance") is None:
+                raise ValueError(f"无法确认 {self.quote} 保证金权益")
+            equity = float(asset["marginBalance"])
+            if not math.isfinite(equity):
+                raise ValueError(f"{self.quote} 保证金权益无效")
+            return equity
         quote_total = float(balance.get(self.quote, {}).get("total") or 0)
         pos = self.position
         if pos is None:
@@ -275,11 +309,28 @@ class CcxtBroker(Broker):
               reduce_only: bool = False, position_side: str | None = None) -> Fill | None:
         if self.unresolved:
             raise OrderStateUnknown(f"订单 {self.unresolved['id']} 状态未知，核对之前不再下单")
+        if not math.isfinite(qty) or qty <= 0:
+            raise ValueError("下单数量无效")
+        reference = price
+        if not reduce_only and self.is_perp and getattr(self.ex, "id", "").startswith("binance"):
+            limits = MarketLimits.from_binance(self.market["info"])
+            ticker = self.ex.fetch_mark_price(self.symbol)
+            reference = float(ticker.get("markPrice") or ticker["info"]["markPrice"])
+            contracts = limits.entry(qty / self.contract_size, reference * self.contract_size)
+            if contracts <= 0:
+                log.warning("%s 风险预算内数量 %.8f 低于市价单门槛，跳过开仓", self.symbol, qty)
+                return None
+            qty = contracts * self.contract_size
         amount = self._amount(qty)
         min_amount = (self.market.get("limits", {}).get("amount", {}) or {}).get("min") or 0
         if amount <= 0 or amount < min_amount:
             log.warning("下单数量 %s 低于交易所最小值 %s，跳过", amount, min_amount)
             return None
+        if not reduce_only:
+            min_cost = (self.market.get("limits", {}).get("cost") or {}).get("min") or 0
+            if amount * self.contract_size * reference < min_cost:
+                log.warning("%s 下单名义价值低于交易所最小值 %s，跳过开仓", self.symbol, min_cost)
+                return None
         params = {}
         if self.is_perp:
             if self.hedged and position_side:
@@ -300,6 +351,19 @@ class CcxtBroker(Broker):
             self.sync_position()
 
     def _apply_close(self, pos: Position, fill: Fill, ts: int) -> Fill:
+        if fill.qty < pos.qty and not math.isclose(fill.qty, pos.qty, rel_tol=1e-9):
+            # A canceled market order can have a partial fill. Preserve the protection
+            # and unallocated entry commission on the remainder.
+            fraction = fill.qty / pos.qty
+            allocated = pos.entry_fee * fraction
+            fill.pnl = pos.side * fill.qty * (fill.price - pos.entry) - fill.fee - allocated
+            part = replace(pos, qty=fill.qty, entry_fee=allocated, funding=pos.funding * fraction)
+            self._record_close(part, fill.price, ts, fill.fee, fill.pnl, fill.reason)
+            pos.qty -= fill.qty
+            pos.entry_fee -= allocated
+            pos.funding *= 1 - fraction
+            pos.margin *= 1 - fraction
+            return fill
         net = pos.side * fill.qty * (fill.price - pos.entry) - fill.fee - pos.entry_fee
         fill.pnl = net
         self._record_close(pos, fill.price, ts, fill.fee, net, fill.reason)
@@ -310,9 +374,10 @@ class CcxtBroker(Broker):
         """The exchange no longer has `pos`. Book it as closed with unknown PnL: we don't
         know at what price, `price` is just where the market is now."""
         note = f"{reason}（{RECONCILED}）"
-        log.warning("交易所已无 %s 持仓，按已平仓记录，盈亏未知：请到交易所成交记录里核对", _describe(pos))
+        log.warning("交易所已减少 %s 持仓，盈亏未知，请核对成交记录", _describe(pos))
         self._record_close(pos, price, ts, 0.0, None, note)
-        self.position = None
+        # sync_position() already installed the authoritative position. Clearing
+        # it here would also discard an opposite or a partially reduced position.
         return Fill(ts, "sell" if pos.side == 1 else "buy", pos.qty, price, 0.0, note)
 
     def open(self, side: int, qty: float, price: float, ts: int, reason: str) -> Fill | None:
