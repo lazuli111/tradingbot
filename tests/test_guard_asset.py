@@ -180,6 +180,44 @@ def test_status_and_manual_flatten_stay_on_their_asset(capsys):
     assert not USDT_FLAG.exists()                        # --flatten doesn't halt
 
 
+def test_guard_retries_failed_reductions_and_checks_actual_positions(monkeypatch):
+    pg.save_state({"peak": 1000, "halted": False, "reason": None}, USDT_STATE)
+    ex = AccountExchange(800, 5000, mixed_book())
+    submit = ex.create_order
+
+    def flaky(symbol, *params):
+        if symbol.startswith("BTC/"):
+            raise TimeoutError()
+        return submit(symbol, *params)
+
+    monkeypatch.setattr(ex, "create_order", flaky)
+    assert pg.check(ex, args()) == 3  # exact 20% threshold
+    assert pg.load_state(0, USDT_STATE)["flatten_pending"]
+    with pytest.raises(ValueError):
+        pg.check(ex, args(resume=True))
+    assert pg.check(ex, args(status=True)) == 0
+    assert len(ex.orders) == 1
+    monkeypatch.setattr(ex, "create_order", submit)
+    assert pg.check(ex, args()) == 0
+    assert not pg.load_state(0, USDT_STATE)["flatten_pending"]
+    assert not pg.open_positions(ex, "USDT")
+    assert len(pg.open_positions(ex, "USDC")) == 2
+    assert USDT_FLAG.exists() and not USDC_FLAG.exists()
+
+
+def test_corrupt_guard_is_not_overwritten_or_treated_as_a_new_peak():
+    ex = AccountExchange(800, 5000, mixed_book())
+    USDT_STATE.parent.mkdir()
+    USDT_STATE.write_text("{")
+    with pytest.raises(ValueError):
+        pg.check(ex, args(status=True))
+    assert not USDT_FLAG.exists()
+    with pytest.raises(ValueError):
+        pg.check(ex, args())
+    assert USDT_STATE.read_text() == "{"
+    assert USDT_FLAG.exists() and not ex.orders
+
+
 def unit_argv(name: str) -> list[str]:
     """the guard's arguments as the systemd unit runs them"""
     text = (ROOT / "deploy" / "systemd" / name).read_text(encoding="utf-8")

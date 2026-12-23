@@ -10,7 +10,7 @@ import pandas as pd
 from ..broker import Broker, Fill, SimBroker
 from ..config import Config, api_credentials
 from ..data import fetch_funding_range, fetch_ohlcv_range, make_exchange, timeframe_ms
-from ..halt import halt_reason
+from ..halt import entry_block
 from ..indicators import atr as compute_atr
 from ..risk import RiskManager
 from ..storage import Storage
@@ -74,8 +74,11 @@ class LiveRunner:
             broker = FractionalEquityBroker(broker, cfg.live.equity_fraction)
             log.info("按账户权益的 %.0f%% 计算仓位（多品种并行）", cfg.live.equity_fraction * 100)
         risk = RiskManager(cfg.risk, cfg.is_perp, cfg.initial_equity)
+        guard = cfg.live.guard_state if mode == "testnet" else None
         self.trader = Trader(risk, broker, allow_short=cfg.is_perp, on_fill=self._on_fill,
-                             halt_check=partial(halt_reason, cfg.live.halt_file))
+                             halt_check=partial(entry_block, cfg.live.halt_file, guard_state=guard,
+                                                max_age=cfg.live.guard_max_age_seconds,
+                                                asset=cfg.symbol.split(":")[0].split("/")[1]))
 
         saved = self.storage.load_state()
         if saved:
@@ -89,6 +92,7 @@ class LiveRunner:
                 risk.peak_equity = risk.day_start_equity = equity
         self.df: pd.DataFrame | None = None
         self._needs_reconcile = False   # an error happened: check the position before going on
+        self._reconciled_at = 0.0
         self._bar_unfinished = False    # the last closed bar wasn't fully processed
         if mode == "testnet":  # the saved state may be stale (e.g. killed mid-order)
             self._reconcile()
@@ -116,6 +120,7 @@ class LiveRunner:
         warning). spot: the bot's holdings exist only locally, so this can only settle an
         order whose outcome was unknown; it can't catch a position that drifted otherwise."""
         self.trader.reconcile(int(time.time() * 1000), self._last_price())
+        self._reconciled_at = time.monotonic()
         self._needs_reconcile = False
 
     def _save(self) -> None:
@@ -193,7 +198,10 @@ class LiveRunner:
         """
         new_bar = False
         try:
-            reconciled = self._needs_reconcile or bool(self.trader.broker.unresolved)
+            # An exchange-side close (e.g. ADL) does not produce a local order error.
+            due = (self.mode == "testnet" and self.cfg.is_perp
+                   and time.monotonic() - self._reconciled_at >= self.cfg.live.reconcile_seconds)
+            reconciled = self._needs_reconcile or bool(self.trader.broker.unresolved) or due
             if reconciled:
                 self._reconcile()
             price = self._last_price()

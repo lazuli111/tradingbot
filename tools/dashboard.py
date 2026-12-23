@@ -103,6 +103,7 @@ class Config:
     curve_points: int = 600
     bot_curve_points: int = 120   # 每个币的账本权益（页面没画，11 个币全量的话 90 天后快照要大好几倍）
     log_tz: tzinfo | None = None  # 机器人日志用服务器本地时间；None = 系统时区
+    growth: bool = False
 
     def path(self, p: str) -> Path:
         return self.root / p
@@ -110,6 +111,9 @@ class Config:
     def accounts(self) -> list[Account]:
         usdt = Account("USDT", self.db, self.guard_state, self.guard_log, self.guard_service, self.guard_timer,
                        self.halt_file, self.bots)
+        if self.growth:
+            unit = ("tradingbot-usdt.service", Path("/var/log/tradingbot-growth.log"))
+            usdt.bots = dict.fromkeys(("BTC", "SOL", "NVDA"), unit)
         return [usdt] + ([self.usdc] if self.usdc else [])
 
 
@@ -400,6 +404,52 @@ def build_snapshot(cfg: Config, now_ms: int | None = None, show=systemctl_show, 
     }
 
 
+def growth_snapshot(cfg, now_ms, alert):
+    """Read only the public projection, never credentials or the execution journal."""
+    data = json.loads(cfg.path("data/growth/dashboard.json").read_text(encoding="utf-8"))
+    if data["plan"] != "growth_half":
+        raise ValueError("unexpected forward plan")
+    if not 0 <= now_ms - data["heartbeat"] <= 120000:
+        alert("serious", "USDT 策略心跳已过期")
+    for name in ("review", "issues"):
+        for key, reason in data[name].items():
+            alert("serious", f"{key} 暂停新增风险 · {reason}")
+    if data["halted"]:
+        alert("critical", "USDT 策略回撤停机")
+    metrics = {k:data[k] for k in ("initial", "equity", "day_open", "anchor", "heartbeat", "decisions")}
+    metrics["reference"] = None
+    try:
+        ref = json.loads(cfg.path("data/growth_ref/latest.json").read_text(encoding="utf-8"))
+        if (ref["mode"] != "virtual_only" or ref["anchor"] != data["anchor"]
+                or ref["capital"] != data["initial"] or ref["plan"] != data["plan"]):
+            raise ValueError("reference clock mismatch")
+        metrics["reference"] = {k:ref[k] for k in ("equity", "through", "max_drawdown_pct", "halted", "open")}
+        if now_ms-ref["through"] > 720000:
+            alert("warning", "四标的模拟对照超过 12 分钟未更新")
+        if ref["halted"]:
+            alert("warning", "四标的模拟对照已停机")
+    except (OSError, KeyError, TypeError, ValueError):
+        if now_ms-data["anchor"] > 720000:
+            alert("warning", "四标的模拟对照数据缺失或起点不符")
+    runs = {}
+    for ticker in ("BTC","SOL","NVDA"):
+        s = ticker+"USDT"
+        p = data["positions"].get(s)
+        broker = dict(position=None, unresolved={"id":s} if s in data["pending"] else None)
+        if p:
+            if not p["protected"]:
+                alert("critical", f"{s} 交易所止损未确认")
+            broker["position"] = dict(side=1 if p["qty"]>0 else -1, qty=abs(p["qty"]), entry=p["entry"],
+                                      stop=float(p["stop"]) if p.get("stop") else None, opened_at=p["opened"],
+                                      protected=p["protected"], mark=p["mark"])
+        tf = "1d" if ticker=="NVDA" else "4h"
+        trader = dict(broker=broker, last_signal=data["last"].get(s))
+        runs[f"testnet:binance:perp:{ticker}/USDT:USDT:{tf}:growth_half"] = dict(
+            state=dict(trader=trader), equity=[])
+    fills = [{**f, "id":i, "run":f["symbol"]} for i,f in enumerate(reversed(data["fills"]))]
+    return metrics, {"runs":runs, "fills":fills}
+
+
 def account_snapshot(cfg: Config, acct: Account, now_ms: int, systemd: _Systemd, mark, alerts: list) -> dict:
     """一套账户的权益曲线、回撤、持仓、成交和 guard；告警加进 alerts（带 account）。"""
     bar_ms = int(cfg.bar_hours * HOUR_MS)
@@ -413,9 +463,13 @@ def account_snapshot(cfg: Config, acct: Account, now_ms: int, systemd: _Systemd,
         return {**view, "enabled": False, "disabled_reason": f"没有账本 {acct.db}"}
 
     # 账本
+    growth = acct.asset == "USDT" and cfg.growth
     try:
-        db = read_db(cfg.path(acct.db))
-    except (sqlite3.Error, OSError) as e:
+        if growth:
+            view["growth"], db = growth_snapshot(cfg, now_ms, alert)
+        else:
+            db = read_db(cfg.path(acct.db))
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as e:
         db = {"runs": {}, "fills": []}
         alert("critical", f"读取账本失败: {e}")
     run_by_base = {run_symbol(r).split("/")[0]: r for r in db["runs"]}
@@ -453,7 +507,9 @@ def account_snapshot(cfg: Config, acct: Account, now_ms: int, systemd: _Systemd,
                         "stop": pos.get("stop"), "liq_price": pos.get("liq_price"),
                         "opened_at": pos.get("opened_at"), "mark": None, "upnl": None, "upnl_pct": None}
             try:
-                m = mark(symbol)
+                m = pos["mark"] if growth else mark(symbol)
+                if growth:
+                    position["protected"] = pos["protected"]
                 position.update(mark=m, upnl=pos["side"] * pos["qty"] * (m - pos["entry"]),
                                 upnl_pct=pos["side"] * (m / pos["entry"] - 1))
             except Exception as e:  # noqa: BLE001 - 标记价只是锦上添花
@@ -684,9 +740,10 @@ def main() -> int:
     ap.add_argument("--ttl", type=float, default=30.0, help="快照缓存秒数")
     ap.add_argument("--max-dd", type=float, default=0.20, help="与 portfolio_guard 的 --max-dd 一致")
     ap.add_argument("--once", action="store_true", help="打印一次快照 JSON 后退出")
+    ap.add_argument("--growth", action="store_true", help="读取 USDT 三标的 Demo 与四标的模拟对照")
     args = ap.parse_args()
 
-    cfg = Config(root=Path(args.root), max_dd=args.max_dd)
+    cfg = Config(root=Path(args.root), max_dd=args.max_dd, growth=args.growth)
     if args.once:
         print(json.dumps(build_snapshot(cfg, mark=MarkCache(fetch_mark)), ensure_ascii=False, indent=1))
         return 0

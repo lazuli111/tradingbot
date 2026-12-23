@@ -1,0 +1,35 @@
+[Unit]
+Description=Independent four-asset growth_half comparison | public prices only
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tradingbot
+WorkingDirectory=/opt/tradingbot-growth/current
+ExecStart=/opt/tradingbot/.venv/bin/python -B -m growth.reference
+Restart=on-failure
+RestartSec=30
+Environment=PYTHONUNBUFFERED=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONNOUSERSITE=1
+UnsetEnvironment=BINANCE_API_KEY BINANCE_API_SECRET
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/opt/tradingbot/data/growth_ref
+InaccessiblePaths=-/opt/tradingbot/.env -/opt/tradingbot/.env.save -/opt/tradingbot/.git -/opt/tradingbot/data/growth -/opt/tradingbot/data/portfolio.db -/opt/tradingbot/data/usdc_basket.db
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+Nice=12
+MemoryHigh=280M
+MemoryMax=460M
+OOMScoreAdjust=750
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

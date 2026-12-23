@@ -85,10 +85,10 @@ class Env:
                      "本地持仓与交易所不一致，以交易所为准：本地 +1 0.0035，交易所 无"),
             log_line(BAR0 + 4 * H + 5000, "INFO", "bot.engine.live",
                      f"K 线收盘 {utc(BAR0, '%Y-%m-%d %H:%M')} close=82887.40 信号=+1 权益=578.00 持仓=无"),
-        ]) + "\n")
+        ]) + "\n", encoding="utf-8")
         (self.logs / "sol.log").write_text(log_line(BAR0 + 4 * H + 3000, "INFO", "bot.engine.live",
                                                     f"K 线收盘 {utc(BAR0, '%Y-%m-%d %H:%M')} close=105.47 "
-                                                    f"信号=+1 权益=575.85 持仓=+1 1.590000 止损 104.62") + "\n")
+                                                    f"信号=+1 权益=575.85 持仓=+1 1.590000 止损 104.62") + "\n", encoding="utf-8")
         self.services = {
             "tradingbot-btc.service": {"ActiveState": "active", "SubState": "running",
                                        "ActiveEnterTimestamp": f"@{(BAR0 - H) // 1000}", "NRestarts": "0"},
@@ -107,7 +107,7 @@ class Env:
         })
 
     def write_guard(self):
-        (self.logs / "guard.log").write_text("\n".join(self.guard_lines) + "\n")
+        (self.logs / "guard.log").write_text("\n".join(self.guard_lines) + "\n", encoding="utf-8")
 
     def show(self, unit, props):
         return {k: v for k, v in self.services[unit].items() if k in props}
@@ -137,6 +137,35 @@ def levels(snap):
 
 
 # ---- 汇总 -----------------------------------------------------------------
+
+def test_growth_mode_uses_its_own_forward_projection(env):
+    env.cfg.growth = True
+    env.services["tradingbot-usdt.service"] = env.services["tradingbot-btc.service"]
+    data = env.cfg.root / "data"
+    (data/"growth").mkdir()
+    (data/"growth_ref").mkdir()
+    info = dict(plan="growth_half", initial=1100, equity=1150, day_open=1140, anchor=NOW-H,
+                heartbeat=NOW-15000, positions={"NVDAUSDT":dict(qty=-2,entry=120,mark=118,stop="125.00",
+                protected=True,opened=NOW-H)}, review={}, issues={}, pending=[], halted=False, decisions={},
+                last={"NVDAUSDT":-1}, fills=[dict(symbol="NVDA",ts=NOW-5000,side="sell",qty=2,
+                price=120,fee=.12,pnl=0,reason="Demo")])
+    ref = dict(mode="virtual_only",anchor=NOW-H,capital=1100,plan="growth_half",equity=1112,
+               through=NOW-120000,max_drawdown_pct=-2,halted="",open=[])
+    (data/"growth"/"dashboard.json").write_text(json.dumps(info),encoding="utf-8")
+    (data/"growth_ref"/"latest.json").write_text(json.dumps(ref),encoding="utf-8")
+    snap = env.snapshot()
+    assert [b["name"] for b in snap["bots"]] == ["BTC","SOL","NVDA"]
+    assert snap["growth"]["reference"]["equity"]==1112
+    assert snap["bots"][-1]["position"]["upnl"]==4
+    assert snap["bots"][-1]["position"]["protected"]
+    assert snap["fills"][0]["symbol"]=="NVDA"
+    assert snap["growth"]["equity"]==1150
+    assert not any("K 线" in a["text"] for a in snap["alerts"])
+    ref["anchor"] += 1
+    (data/"growth_ref"/"latest.json").write_text(json.dumps(ref),encoding="utf-8")
+    assert env.snapshot()["growth"]["reference"] is None
+    assert any("起点" in a["text"] for a in env.snapshot()["alerts"])
+
 
 def test_account_from_guard_log_and_state(env):
     a = env.snapshot()["account"]
@@ -274,7 +303,7 @@ def test_systemctl_show_raises_on_failure(monkeypatch):
     assert dash.systemctl_show("x.service", ["ActiveState"]) == {"ActiveState": "active"}
 
 
-def test_cgroup_state(tmp_path):
+def test_cgroup_state(tmp_path, monkeypatch):
     root, proc = tmp_path / "cg", tmp_path / "proc"
     (root / "a.service").mkdir(parents=True)
     (root / "a.service" / "cgroup.events").write_text("populated 1\nfrozen 0\n")
@@ -285,6 +314,8 @@ def test_cgroup_state(tmp_path):
     (proc / "4400").mkdir(parents=True)
     (proc / "4401").mkdir()
     (proc / "stat").write_text("cpu 1 2 3\nbtime 1792640000\n")
+    if not hasattr(os, "sysconf"):  # The synthetic Linux /proc tree also runs on Windows.
+        monkeypatch.setattr(os, "sysconf", lambda key: 100, raising=False)
     ticks = os.sysconf("SC_CLK_TCK")
     fields = lambda start: " ".join(["S"] + ["0"] * 18 + [str(start)] + ["0"] * 10)
     (proc / "4400" / "stat").write_text(f"4400 (python (x)) {fields(500 * ticks)}")
@@ -341,7 +372,7 @@ def shared(env):
                     "本地持仓与交易所不一致，以交易所为准：本地 +1 0.0035，交易所 无"),
         tagged_line(BAR0 + 4 * H + 3000, "INFO", "bot.engine.live", "BTC/USDT", bar_msg("82887.40", "+1", "578.00")),
         tagged_line(BAR0 + 4 * H + 4000, "INFO", "bot.engine.live", "SOL/USDT", bar_msg("105.47", "+1", "575.85")),
-    ]) + "\n")
+    ]) + "\n", encoding="utf-8")
     usdt = ("tradingbot-usdt.service", env.logs / "usdt.log")
     env.cfg.bots = {"BTC": [usdt, ("tradingbot-btc.service", env.logs / "btc.log")],
                     "SOL": [usdt, ("tradingbot-sol.service", env.logs / "sol.log")]}
@@ -482,7 +513,8 @@ def basket(shared):
         f"{utc(BAR0 - 2 * H)}  权益 5000.00  峰值 5000.00  回撤 +0.00%  持仓 2  免费 4100.00",
         f"{utc(NOW - 3 * 60_000)}  权益 5012.30  峰值 5030.00  回撤 -0.35%  持仓 2  免费 3950.00",
     ]
-    env.write_usdc_guard = lambda: (env.logs / "guard-usdc.log").write_text("\n".join(env.usdc_guard_lines) + "\n")
+    env.write_usdc_guard = lambda: (env.logs / "guard-usdc.log").write_text(
+        "\n".join(env.usdc_guard_lines) + "\n", encoding="utf-8")
     env.write_usdc_guard()
     lines = [tagged_line(BAR0 - H, "INFO", "bot.engine.live_multi", "-",
                          "启动 testnet 模式（一个进程 9 个币）: binance BTC/USDC,... 4h 每个币按权益的 11.11%，停机标志 data/HALT_USDC")]
@@ -500,7 +532,7 @@ def basket(shared):
     for i, c in enumerate(dash.USDC_COINS):
         lines.append(tagged_line(BAR0 + 4 * H + 1000 * (i + 1), "INFO", "bot.engine.live", f"{c}/USDC",
                                  bar_msg(USDC_CLOSE[c], "-1" if c == "ADA" else "+1", "556.50")))
-    (env.logs / "usdc.log").write_text("\n".join(lines) + "\n")
+    (env.logs / "usdc.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
     env.cfg.usdc = dash.Account(**{**dash.usdc_basket().__dict__, "guard_log": env.logs / "guard-usdc.log",
                                    "bots": {c: ("tradingbot-usdc.service", env.logs / "usdc.log") for c in dash.USDC_COINS}})
     env.services.update({
@@ -536,7 +568,7 @@ def test_default_config_matches_the_usdc_units_and_config():
     assert list(cfg.symbols) == [f"{c}/USDC" for c in dash.USDC_COINS]
     assert (cfg.live.db_path, cfg.live.halt_file) == (usdc.db, usdc.halt_file)
     assert pg.files_for("USDC") == (Path(usdc.guard_state), Path(usdc.halt_file))
-    assert f"StandardOutput=append:{usdc.guard_log}" in guard and "--asset USDC" in guard
+    assert f"StandardOutput=append:{usdc.guard_log.as_posix()}" in guard and "--asset USDC" in guard
     assert f"--max-dd {dash.Config().max_dd:.2f}" in guard
     assert (usdc.guard_service, usdc.guard_timer) == ("tradingbot-guard-usdc.service", "tradingbot-guard-usdc.timer")
     assert (root / "deploy/systemd" / usdc.guard_timer).exists()

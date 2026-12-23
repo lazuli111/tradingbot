@@ -7,9 +7,37 @@ tools/portfolio_guard.py 触发时写 data/HALT（内容是原因），`--resume
 """
 from __future__ import annotations
 
+import json
+import math
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 HALT_FILE = "data/HALT"
+
+
+def entry_block(path: str | Path, guard_state: str | Path | None,
+                max_age: int, asset: str) -> str | None:
+    """Manual HALT always wins. A configured guard must be healthy at entry time."""
+    reason = halt_reason(path)
+    if reason or guard_state is None:
+        return reason
+    try:
+        data = json.loads(Path(guard_state).read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("asset") != asset:
+            return f"组合风控状态与 {asset} 不匹配"
+        if data.get("halted") is not False:
+            return "组合风控未确认允许开仓"
+        peak = float(data["peak"])
+        if not math.isfinite(peak) or peak <= 0:
+            return "组合风控峰值无效"
+        stamp = datetime.strptime(data["updated"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        age = time.time() - stamp.timestamp()
+        if not 0 <= age <= max_age:
+            return f"组合风控心跳异常，距今 {age:.0f} 秒"
+    except (OSError, KeyError, ValueError, TypeError, OverflowError):
+        return f"无法核实组合风控状态 {guard_state}"
+    return None
 
 
 def halt_reason(path: str | Path = HALT_FILE) -> str | None:

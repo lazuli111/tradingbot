@@ -104,7 +104,7 @@ class Trader:
         if current != 0:
             fill = self.broker.close(price, ts, "signal")
             self._emit(fill)
-            if fill is None:  # couldn't close (e.g. below exchange minimum) — retry next bar
+            if fill is None or self.broker.position is not None:  # includes partial closes
                 return
         if target != 0:
             equity = self.broker.equity(price)

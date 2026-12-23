@@ -34,6 +34,10 @@ risk:
 
 live:
   poll_seconds: 30
+  reconcile_seconds: 120     # 定时核对交易所持仓，减少自动减仓后的状态偏差
+  # 先核对同一资产的 guard 实际写入路径和心跳，再启用下面两行
+  # guard_state: data/portfolio_guard.json
+  # guard_max_age_seconds: 720
   warmup_bars: 300
   db_path: data/portfolio.db
   equity_fraction: 0.5       # 两个品种各用一半权益；N 个品种就填 1/N

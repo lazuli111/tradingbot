@@ -48,6 +48,10 @@ class LiveConfig:
     equity_fraction: float = 1.0
     # 组合层停机标志：tools/portfolio_guard.py 触发时写，存在时不开新仓（见 bot/halt.py）
     halt_file: str = HALT_FILE
+    # For an account protected by portfolio_guard, require a fresh successful check before entry.
+    guard_state: str | None = None
+    guard_max_age_seconds: int = 720
+    reconcile_seconds: int = 120
 
 
 @dataclass
@@ -100,6 +104,14 @@ class Config:
             raise ValueError("max_drawdown / daily_loss_limit 应在 (0, 1) 之间")
         if not 0 < self.live.equity_fraction <= 1:
             raise ValueError("live.equity_fraction 应在 (0, 1] 之间")
+        if self.live.guard_state is not None and (
+            not isinstance(self.live.guard_state, str) or not self.live.guard_state.strip()
+        ):
+            raise ValueError("live.guard_state 必须指向组合风控状态文件")
+        for name in ("guard_max_age_seconds", "reconcile_seconds", "poll_seconds"):
+            value = getattr(self.live, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"live.{name} 必须为正整数")
         if self.symbols:
             self._validate_symbols()
         if self.is_perp:

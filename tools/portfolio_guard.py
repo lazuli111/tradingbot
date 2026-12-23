@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from datetime import datetime, timezone
@@ -32,6 +33,7 @@ import ccxt  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 
 from bot.config import api_credentials  # noqa: E402
+from bot.demo import require_demo_endpoints  # noqa: E402
 from bot.halt import HALT_FILE, clear_halt, halt_reason, write_halt  # noqa: E402
 
 STATE = Path("data/portfolio_guard.json")
@@ -59,6 +61,7 @@ def make_demo_exchange(exchange_id: str, creds: dict):
         ex.enable_demo_trading(True)
     else:
         ex.set_sandbox_mode(True)
+    require_demo_endpoints(ex, perp=True)
     return ex
 
 
@@ -69,10 +72,12 @@ def now() -> str:
 def load_state(equity: float, path: Path | None = None) -> dict:
     path = path or STATE
     if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(saved, dict) or type(saved.get("halted")) is not bool
+                or type(saved.get("peak")) not in (float, int)
+                or not math.isfinite(saved["peak"]) or saved["peak"] <= 0):
+            raise ValueError("组合风控状态损坏，拒绝重置峰值")
+        return saved
     return {"peak": equity, "halted": False, "reason": None, "updated": None}
 
 
@@ -80,7 +85,9 @@ def save_state(state: dict, path: Path | None = None) -> None:
     path = path or STATE
     path.parent.mkdir(parents=True, exist_ok=True)
     state["updated"] = now()
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def margin_asset(position: dict) -> str | None:
@@ -121,15 +128,27 @@ def check(ex, args) -> int:
     asset = getattr(args, "asset", "USDT")
     state_path, halt_path = files_for(asset)
     balance = ex.fetch_balance()[asset]
-    equity = float(balance.get("total") or 0)
+    equity = float(balance["total"])
+    if not math.isfinite(equity):
+        raise ValueError("组合权益无效")
     positions = open_positions(ex, asset)
-    state = load_state(equity, state_path)
+    try:
+        state = load_state(equity, state_path)
+        if state.get("asset", asset) != asset or state["peak"] <= 0:
+            raise ValueError("组合风控资产或峰值不匹配")
+    except (ValueError, OSError):
+        if not args.status:
+            write_halt("组合风控状态异常，保留原文件并暂停开仓，请人工核对", halt_path)
+        raise
+    state["asset"] = asset
 
     if args.resume:
-        state = {"peak": equity, "halted": False, "reason": None, "updated": None}
+        if equity <= 0 or (state.get("flatten_pending") and positions):
+            raise ValueError("权益不足或仍有待清仓的仓位，拒绝恢复")
+        state = {"asset": asset, "peak": equity, "halted": False, "reason": None, "updated": None}
         save_state(state, state_path)
         removed = clear_halt(halt_path)
-        print(f"{now()}  已解除停机{'（已删除 ' + str(halt_path) + '）' if removed else ''}，峰值重置为 {equity:.2f}")
+        print(f"{now()}  已解除停机{'（已删除 ' + halt_path.as_posix() + '）' if removed else ''}，峰值重置为 {equity:.2f}")
         return 0
 
     if equity > state["peak"]:
@@ -159,19 +178,35 @@ def check(ex, args) -> int:
         if flag is None:  # 停机标志被删了，或者是加这个标志之前就停机的：补上，机器人才会停止开仓
             write_halt(state.get("reason") or "组合已停机", halt_path)
             print(f"{now()}  已停机但没有 {halt_path}，已补写", flush=True)
+        if state.get("flatten_pending"):
+            return finish_flatten(ex, asset, state, state_path)
         save_state(state, state_path)
         return 0
 
-    if dd <= -args.max_dd:
+    if not 0 < args.max_dd < 1:
+        raise ValueError("max_dd 须在 (0, 1) 内")
+    if equity <= state["peak"] * (1 - args.max_dd):
         reason = f"组合回撤 {dd:.2%}（阈值 {args.max_dd:.0%}）"
         print(f"{now()}  组合回撤 {dd:.2%} 触发阈值 {args.max_dd:.0%}，清仓并停机")
         write_halt(reason, halt_path)  # 先挡住新开仓，再清仓
-        closed = flatten(ex, asset)
-        state.update(halted=True, reason=reason, updated=None, closed=closed)
+        state.update(halted=True, reason=reason, updated=None, closed=0, flatten_pending=True)
         save_state(state, state_path)
+        finish_flatten(ex, asset, state, state_path)
         return 3
 
     save_state(state, state_path)
+    return 0
+
+
+def finish_flatten(ex, asset: str, state: dict, path: Path) -> int:
+    """Only retry a drawdown-triggered flatten. An order acknowledgement is not a fill."""
+    state["closed"] = state.get("closed", 0) + flatten(ex, asset)
+    remaining = open_positions(ex, asset)
+    state["flatten_pending"] = bool(remaining)
+    save_state(state, path)
+    if remaining:
+        print(f"{now()}  清仓未完成，{asset} 剩余 {len(remaining)} 个仓位，下轮复核并重试", flush=True)
+        return 3
     return 0
 
 
@@ -203,7 +238,7 @@ def main() -> int:
         try:
             code = check(ex, args)
             if code == 3:
-                print(f"{now()}  已清仓并停机；继续值守，人工 --resume 后恢复", flush=True)
+                print(f"{now()}  已停机，继续复核清仓状态，人工 --resume 后恢复", flush=True)
         except Exception as e:  # noqa: BLE001
             print(f"{now()}  本轮检查失败: {e}", flush=True)
         time.sleep(args.loop)

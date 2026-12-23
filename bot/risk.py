@@ -50,7 +50,7 @@ class RiskManager:
         return True, ""
 
     def plan(self, side: int, equity: float, price: float, atr: float) -> OrderPlan | None:
-        if side == 0 or equity <= 0 or price <= 0 or not math.isfinite(atr) or atr <= 0:
+        if side == 0 or not all(math.isfinite(v) and v > 0 for v in (equity, price, atr)):
             return None
         stop_distance = atr * self.cfg.stop_atr_mult
         qty_by_risk = equity * self.cfg.risk_per_trade / stop_distance
