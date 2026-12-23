@@ -42,7 +42,7 @@ Copy-Item config.example.yaml config.yaml
 .venv/bin/python main.py testnet-multi --config config.usdc-basket.yaml
 ```
 
-服务器上的实时情况可以用只读看板查看：`ssh -N -L 8765:127.0.0.1:8765 admin@<服务器IP>`，然后打开 http://127.0.0.1:8765 。安装和使用说明见 `DEPLOY.md` 第 11 节。
+用 [SSH 隧道](DEPLOY.md#打开看板)连接只读看板，然后在本机打开 http://127.0.0.1:8765 。切换策略后，USDT 标签显示切换以来的收益，账户历史曲线保留原策略的记录。
 
 常用参数：`--exchange`（任意 ccxt 交易所 ID，默认 binance）、`--symbol`、`--timeframe`、`--strategy`、`--config`。
 

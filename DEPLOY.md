@@ -1,5 +1,7 @@
 # 部署到常驻主机
 
+已运行双账户服务的主机如需切换到 USDT 三标的 Demo，请使用[切换、监控与回滚手册](GROWTH.md)。完成切换后，保留原版 USDT 服务定义用于回滚，不要同时运行旧的 BTC、SOL 进程。
+
 目标：让机器人 24/7 跑，不依赖你自己的电脑。整套方案只用到 Python + 一个 Docker 容器（或 systemd 服务），代码不用改。
 
 ## 0. 先选主机
@@ -150,6 +152,8 @@ docker compose exec guard python tools/portfolio_guard.py --status   # 账户权
 
 ## 11. 只读看板（`tools/dashboard.py`）
 
+使用 `--growth` 时，USDT 标签显示 BTC、SOL 和 NVDA 自策略切换以来的收益。上方卡片按同一时间和本金对照三标的 Demo 与四标的独立模拟，下方账户曲线和风控峰值包含旧策略历史。看板从 `data/growth/dashboard.json` 与 `data/growth_ref/latest.json` 读取这两组数据。USDC 继续沿用原有数据源。以下双币说明适用于原版 USDT。
+
 在自己的电脑或手机上看服务器上的权益曲线、回撤、持仓、成交和运行健康度。同一个 Demo 账户按保证金资产分两套显示（页面上两个标签）：USDT（BTC + SOL）和 USDC 9 币篮子（第 12、13 节），各有自己的权益曲线、峰值、回撤、离 20% 停机线的距离、持仓、止损、guard 和停机标志；告警合在一起列在最上面，每条前面标着 USDT 或 USDC。
 
 **安全设计**
@@ -181,10 +185,10 @@ curl -s -H 'Host: 127.0.0.1:8765' http://127.0.0.1:8765/api/snapshot | head -c 3
 
 ### 打开看板
 
-**电脑**（保持这个终端开着，然后浏览器打开 http://127.0.0.1:8765 ）：
+**电脑**上将 `ops@host.example` 换成你的 SSH 用户名和主机名。保持终端开着，然后在浏览器打开 http://127.0.0.1:8765 。
 
 ```bash
-ssh -N -L 8765:127.0.0.1:8765 admin@8.216.9.170
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 ops@host.example
 ```
 
 **手机**：用支持端口转发的 SSH App（iOS / Android 都可用 Termius）：新建 Port Forwarding → Local，本地端口 `8765`，目标 `127.0.0.1:8765`，主机选这台服务器；连上后手机浏览器打开 `http://127.0.0.1:8765`。
