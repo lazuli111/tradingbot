@@ -56,10 +56,11 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .alerts { list-style: none; margin: 0; padding: 0; }
 .alerts li { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; }
 .alerts li .dot { position: relative; top: -1px; }
-.bots { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.bots { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 12px; margin-bottom: 12px; }
 .bots .card { margin-bottom: 0; }
-.kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0; }
-.kv dt { color: var(--text-2); } .kv dd { margin: 0; text-align: right; }
+.kv { display: grid; grid-template-columns: fit-content(45%) minmax(0, 1fr); gap: 3px 12px; margin: 0; }
+.kv dt { color: var(--text-2); } .kv dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.kv .badge { max-width: 100%; white-space: normal; }
 .bot-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 .bot-head h2 { margin: 0; }
 details { margin-top: 8px; } summary { cursor: pointer; color: var(--text-2); }
@@ -271,9 +272,10 @@ function renderTabs(cur, alerts) {
   $("tabs").replaceChildren(...accounts().map((acct) => {
     const bad = alerts.find((a) => a.account === acct.asset && a.level !== "info");
     const level = !acct.enabled ? "info" : bad ? bad.level : "good";
-    const a = acct.account;
+    const g = acct.growth;
+    const a = g ? { equity: g.equity, return: g.equity/g.initial-1 } : acct.account;
     const sub = !acct.enabled ? "未启用" : a ? h("span", { class: "num" }, `${coinsLabel(acct)} · ${num(a.equity)} · `,
-      h("span", { class: tone(a.return) }, pct(a.return))) : `${coinsLabel(acct)} · 还没有权益记录`;
+      g ? "切换后 " : "", h("span", { class: tone(a.return) }, pct(a.return))) : `${coinsLabel(acct)} · 还没有权益记录`;
     return h("a", { class: `tab lv-${level}`, href: `#${acct.asset.toLowerCase()}`, role: "tab",
       "aria-selected": String(acct === cur), title: LEVEL_TEXT[level] },
       h("span", { class: "t1" }, h("span", { class: "dot" }), acct.asset), h("span", { class: "t2" }, sub));
@@ -324,7 +326,7 @@ function renderTiles(acct) {
   if (!a) { el.replaceChildren(tile(`${cur} 权益`, "—", "guard 日志里还没有记录")); return; }
   const stale = Date.now() - a.as_of > snap.thresholds.guard_stale_min * 60000;
   el.replaceChildren(
-    tile(`${cur} 权益`, num(a.equity),
+    tile(`${cur} ${acct.growth ? "账户历史权益" : "权益"}`, num(a.equity),
       h("span", {}, h("span", { class: tone(a.return) }, pct(a.return)), ` 自 ${fmtTime(a.start_ts)} 起（${num(a.start_equity)}）`)),
     tile("相对峰值回撤", pct(a.drawdown), `峰值 ${num(a.peak)}`, a.drawdown < 0 ? "neg" : ""),
     tile(`离 guard 熔断线（回撤 −${(a.max_dd * 100).toFixed(0)}%）`, `还差 ${(a.distance_pct * 100).toFixed(2)} 点`,
@@ -336,7 +338,7 @@ function renderTiles(acct) {
 
 function renderChart(acct) {
   const el = $("chart"), a = acct.account, pts = acct.curve;
-  $("chart-title").textContent = `${acct.asset} 权益（Binance Demo，guard 每 5 分钟记录一次）`;
+  $("chart-title").textContent = `${acct.asset} 权益${acct.growth ? " · 含切换前历史" : ""}（Binance Demo，guard 每 5 分钟记录一次）`;
   const legend = $("legend");
   el.replaceChildren();
   legend.replaceChildren();
