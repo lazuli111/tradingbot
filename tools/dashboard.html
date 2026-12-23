@@ -120,6 +120,12 @@ table.coins th:nth-child(2), table.coins td:nth-child(2) { text-align: left; }
 
   <div id="panel" role="tabpanel">
   <div id="disabled" class="card empty"></div>
+  <section id="growth" hidden class="card">
+    <h2>USDT · 2 倍增强，震荡时股票新仓风险减半</h2>
+    <p class="meta" id="growth-start"></p>
+    <div class="tiles" id="growth-values"></div>
+    <div class="meta" id="growth-detail"></div>
+  </section>
   <section class="tiles" id="tiles"></section>
 
   <div class="card" id="chart-card">
@@ -159,8 +165,7 @@ table.coins th:nth-child(2), table.coins td:nth-child(2) { text-align: left; }
 
   <footer>
     <p>只读看板：没有任何下单、平仓或启停服务的操作。页面每 60 秒自动刷新，服务端快照最多缓存 30 秒。</p>
-    <p>同一个 Demo 账户按保证金资产分两套：USDT（BTC + SOL，每笔风险 1%）和 USDC（9 币篮子，每笔 3%），
-       各有自己的 guard（回撤 20% 停机）和停机标志。上面的告警是两套合在一起的，前面标着是哪一套。</p>
+    <p>USDT 和 USDC 使用各自的组合风控、权益峰值和停机标志。组合回撤达到 20% 时停机。上面的告警按保证金资产标记。</p>
     <p>判断数据是否过期：顶部“数据生成于”超过 2 分钟（或显示连接失败）说明看板服务或 SSH 隧道断了；
        账户权益的“记录于”超过 12 分钟说明 guard 没在跑；机器人 K 线收盘后超过 4.5 小时没有新 K 线说明机器人卡住了。以上都会在“告警”里标出。</p>
     <p>时间均为本机时区；K 线开收盘时间另附 UTC。</p>
@@ -276,6 +281,7 @@ function renderTabs(cur, alerts) {
 }
 function renderAccount(acct) {
   const on = acct.enabled;
+  renderGrowth(acct.growth);
   for (const id of ["tiles", "chart-card", "fills-card", "guard-card"]) $(id).style.display = on ? "" : "none";
   $("disabled").style.display = on ? "none" : "";
   if (!on) {
@@ -288,6 +294,25 @@ function renderAccount(acct) {
   renderBots(acct);
   renderFills(acct.fills);
   renderGuard(acct);
+}
+
+function renderGrowth(g) {
+  $("growth").hidden = !g;
+  if (!g) return;
+  const ref = g.reference;
+  const result = g.equity/g.initial-1;
+  const referenceReturn = ref ? ref.equity/g.initial-1 : null;
+  $("growth-start").textContent = "共同起点 " + fmtTime(g.anchor,true) + "　本金 " + num(g.initial) +
+    " USDT　·　Demo 保留 SNDK 的 1/3 预算　·　下方曲线含旧策略历史";
+  $("growth-values").replaceChildren(
+    tile("三标的 · 币安 Demo", num(g.equity), pct(result)+" · "+ago(g.heartbeat), tone(result)),
+    tile("四标的 · 纯模拟", ref ? num(ref.equity) : "等待收盘", ref ? pct(referenceReturn)+" · "+ago(ref.through) : "每 5 分钟结算", tone(referenceReturn)),
+    tile("模拟减 Demo", ref ? signed(ref.equity-g.equity)+" USDT" : "—", "计价时点及成交条件有差异"),
+    tile("当日 Demo 收益", pct(g.equity/g.day_open-1), "UTC 日初亏损达 3% 暂停新仓"));
+  const names = ref ? ref.open.map(p=>p.symbol+(p.qty>0?" 多 ":" 空 ")+qtyFmt(Math.abs(p.qty))) : [];
+  $("growth-detail").textContent = "四标的模拟持仓　"+(ref ? names.join("　·　") || "空仓" : "等待首个完整区间")+
+    (ref ? "　｜　最大回撤 "+pct(ref.max_drawdown_pct/100) : "")+
+    "　｜　风险档位用于计算每笔止损预算";
 }
 
 function tile(label, value, sub, cls) {
@@ -422,6 +447,15 @@ function renderBots(acct) {
     const rows = [];
     const row = (k, v, cls) => rows.push(h("dt", {}, k), h("dd", { class: `num ${cls || ""}` }, v));
     row("服务", serviceBadge(svc));
+    if (acct.growth) {
+      const eq = b.name === "NVDA";
+      row("信号时点", eq ? "美股交易日 09:35 纽约" : "每 4 小时收盘");
+      row("预算 / 逐仓杠杆", eq ? "1/3 · 1 倍" : "1/6 · 2 倍");
+      const d = acct.growth.decisions[b.name+"USDT"];
+      row("最近信号", d ? sigText(d.side)+" · "+fmtTime(d.ts) : "等待首次信号");
+      if (eq && d) row("新仓风险",d.scale===0.5 ? "震荡减半 · 1%" : "常规 · 2%");
+      if (p) row("交易所止损",p.protected?"已确认":"待核对",p.protected?"pos":"neg");
+    }
     if (p) {
       row("持仓", `${p.side > 0 ? "多" : "空"} ${qtyFmt(p.qty)}`, p.side > 0 ? "pos" : "neg");
       row("入场价", px(p.entry));
@@ -439,13 +473,13 @@ function renderBots(acct) {
       if (lb.close != null) row("收盘价", px(lb.close));
       row("距收盘", `${ago(lb.close_ts)} / 警戒 ${(limit / 3600000).toFixed(1)} 小时`, b.bar_overdue ? "neg" : "");
       row("本币权益（账本）", num(lb.equity));
-    } else {
+    } else if (!acct.growth) {
       row("最近 K 线", "账本里还没有记录");
     }
     const det = h("details", {}, h("summary", {}, `最近 ERROR ${b.errors.length} 条 · 对账警告 ${b.warnings.length} 条（24 小时内 ${b.errors_24h} / ${b.warnings_24h}）`),
       h("ul", { class: "loglist" }, logItems(botLogs([b]), false)));
     return h("div", { class: "card" }, h("div", { class: "bot-head" }, h("h2", {}, b.name, " ", h("span", { class: "meta" }, b.symbol)),
-      b.bar_overdue ? badge("serious", "K 线超时") : null), h("dl", { class: "kv" }, rows), det);
+      b.bar_overdue ? badge("serious", "K 线超时") : null), h("dl", { class: "kv" }, rows), acct.growth ? null : det);
   }));
 }
 
