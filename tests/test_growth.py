@@ -3,6 +3,8 @@
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from io import BytesIO
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -252,6 +254,30 @@ def test_independent_guard_only_reduces_managed_positions(sim):
     assert load(e.guard)["flatten_pending"] and e.halt.exists()
 
 
+@pytest.mark.parametrize("change", [{"positionAmt": -1}, {"positionAmt": 5}, {"entryPrice": "150"}])
+def test_external_change_to_owned_symbol_stops_all_reductions(sim, change):
+    e, api, now = sim
+    e.decide(NV, DECISION)
+    api.active[NV].update(change)
+    e.reconcile()
+    assert not e.book["owned"][NV]["protected"]
+    assert NV in e.book["review"] and not e.can_enter()
+    now[0] += DAY
+    e.decide(NV, {**DECISION, "ts": now[0], "side": 0})
+    api.eq = 1000
+    assert check(api, e.guard, e.halt, e.file) == 3
+    assert len(api.sent) == 1 and api.active[NV]
+    assert load(e.guard)["flatten_pending"] and e.halt.exists()
+
+
+def test_flat_does_not_cancel_unowned_stop_with_similar_prefix(sim):
+    e, api, _ = sim
+    api.stops.append(dict(symbol=NV, clientAlgoId=f"{PREFIX}{NV}-123-s"))
+    e.reconcile()
+    assert len(api.stops) == 1 and not e.can_enter()
+    assert NV in e.issues and "algo" in e.issues
+
+
 @pytest.mark.parametrize("cause", ["manual", "stale", "day", "asset", "unknown", "late", "external"])
 def test_block_entries_only(sim, cause):
     e, api, now = sim
@@ -334,6 +360,43 @@ def test_narrow_demo_transport_and_isolation(tmp_path):
     for scope in ("test", "read", "guard", "setup"):
         with pytest.raises(PermissionError):
             Demo(env, access=scope).market(BTC, 0.1, PREFIX + "x")
+
+
+def test_cancel_checks_scope_then_sends_only_client_id(tmp_path, monkeypatch):
+    requests = []
+
+    class Client:
+        def __init__(self, host, **kwargs):
+            assert host == "demo-fapi.binance.com"
+
+        def request(self, method, path, body, headers):
+            requests.append((method, urlsplit(path), body))
+
+        def getresponse(self):
+            response = BytesIO(b'{"code":200}')
+            response.status = 200
+            return response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("growth.exchange.http.client.HTTPSConnection", Client)
+    env = tmp_path / "mock"
+    env.write_text("BINANCE_API_KEY=fake\nBINANCE_API_SECRET=example\n", encoding="utf-8")
+    api = Demo(env, access="trade")
+    cid = f"{PREFIX}{NV}-123-s"
+    for name in ("SNDKUSDT", "BTCUSDC", BTC):
+        with pytest.raises(ValueError):
+            api.cancel_stop(name, cid)
+    with pytest.raises(PermissionError):
+        Demo(env, access="guard").cancel_stop(NV, cid)
+    api.cancel_stop(NV, cid)
+    assert len(requests) == 1
+    method, url, body = requests[0]
+    assert method == "DELETE" and url.path == "/fapi/v1/algoOrder" and body is None
+    query = parse_qs(url.query)
+    assert set(query) == {"clientAlgoId", "timestamp", "recvWindow", "signature"}
+    assert query["clientAlgoId"] == [cid]
 
 
 def test_reference_against_frozen_replay_and_restart(tmp_path, monkeypatch):

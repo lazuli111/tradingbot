@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from bot.halt import write_halt
-from .exchange import Demo, LEVERAGE, PREFIX, clock
+from .exchange import Demo, LEVERAGE, PREFIX, clock, matches_position
 from .store import GUARD, HALT, ROOT, HOME, load, save, utc
 
 LIMIT = 0.20
@@ -48,7 +48,7 @@ def check(api, guard=GUARD, halt=HALT, book=HOME / "book.json"):
     )
     if state["flatten_pending"]:
         for s, p in positions.items():
-            if s not in LEVERAGE or s not in info["owned"]:
+            if s not in LEVERAGE or not matches_position(info["owned"].get(s), p):
                 print(utc(), "unmanaged USDT exposure: review required", s, flush=True)
                 continue
             try:

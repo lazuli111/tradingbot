@@ -64,7 +64,11 @@ def allowed(method, route, args):
     if s not in LEVERAGE or not str(args.get("clientAlgoId", PREFIX)).startswith(PREFIX):
         return False
     if method == "DELETE":
-        return route == "v1/algoOrder" and set(args) == {"symbol", "clientAlgoId"}
+        return (
+            route == "v1/algoOrder"
+            and set(args) == {"symbol", "clientAlgoId"}
+            and str(args["clientAlgoId"]).startswith(f"{PREFIX}{s}-")
+        )
     if method != "POST":
         return False
     if route == "v1/leverage":
@@ -127,6 +131,9 @@ class Demo:
                 raise PermissionError(f"disabled endpoint for {self.access}")
         headers = {}
         path = "/fapi/" + route
+        if method == "DELETE":
+            # The symbol above restricts our scope locally. Cancel Algo Order takes an ID only.
+            args = {"clientAlgoId": args["clientAlgoId"]}
         if route in PUBLIC:
             query = urlencode(args)
         else:
@@ -265,6 +272,21 @@ def configured(config):
         and int(config[s]["leverage"]) == lev
         and str(config[s]["isAutoAddMargin"]).lower() == "false"
         for s, lev in LEVERAGE.items()
+    )
+
+
+def matches_position(owned, position):
+    """Only the expected side, entry and remaining quantity can belong to this strategy."""
+    if not owned:
+        return False
+    qty = float(position["positionAmt"])
+    return (
+        qty * owned["qty"] > 0
+        and abs(qty) <= abs(owned["qty"]) + 1e-10
+        and (
+            owned["entry"] is None
+            or math.isclose(owned["entry"], positive(position["entryPrice"]), rel_tol=1e-5)
+        )
     )
 
 

@@ -10,7 +10,7 @@ from bot.halt import entry_block, write_halt
 from bot.order_limits import MarketLimits
 from experiments.ai_usdt import BAR, DAY, STEP
 
-from .exchange import DemoError, LEVERAGE, PREFIX, clock, configured, positive
+from .exchange import DemoError, LEVERAGE, PREFIX, clock, configured, matches_position, positive
 from .guard import guard_state
 from .signals import crypto, local_day, market_day, open_ms, quantity, stocks
 from .store import GUARD, HALT, HOME, event, load, save
@@ -171,11 +171,15 @@ class Engine:
                 raise RuntimeError("entry interlock")
         else:
             amount = float(self.positions[s]["positionAmt"])
-            if s not in b["owned"] or amount * qty >= 0 or abs(qty) > abs(amount):
+            if (
+                not matches_position(b["owned"].get(s), self.positions[s])
+                or amount * qty >= 0
+                or abs(qty) > abs(amount)
+            ):
                 raise RuntimeError("unsafe reduction")
         if s in b["pending"]:
             raise RuntimeError("order still pending")
-        cid = f"{PREFIX}{s}-{clock()}"
+        cid = f"{PREFIX}{s}-{clock()}" + ("" if entering else "-r")
         b["pending"][s] = dict(cid=cid, qty=qty, reason=reason, ts=clock())
         if entering:
             b["owned"][s] = dict(
@@ -268,7 +272,8 @@ class Engine:
             self.issues[s] = "entry awaiting position confirmation"
             return
         for old in self.owned_stops(s):
-            self.api.cancel_stop(s, old["clientAlgoId"])
+            if t and old["clientAlgoId"] == t["cid"]:
+                self.api.cancel_stop(s, old["clientAlgoId"])
         if self.owned_stops(s):
             self.refresh()
         if s in self.positions or self.owned_stops(s):
@@ -282,11 +287,9 @@ class Engine:
         p = self.positions[s]
         t = b["owned"][s]
         qty, price = float(p["positionAmt"]), positive(p["entryPrice"])
-        if (
-            qty * t["qty"] <= 0
-            or abs(qty) > abs(t["qty"]) + 1e-10
-            or (t.get("entry") and not math.isclose(t["entry"], price, rel_tol=1e-5))
-        ):
+        if not matches_position(t, p):
+            t["protected"] = False
+            self.issues[s] = "unrecognized exposure change"
             self.review(s, "unrecognized exposure change")
             return
         t.update(qty=qty, entry=price, protected=False)
