@@ -11,6 +11,7 @@ from experiments.ai_usdt import BAR, DAY, STEP, Case, PORTFOLIOS, features, read
 from experiments.equity_sessions import adjusted_daily, next_day
 from experiments.regime_study import regime
 from tools.ai_shadow import HOURLY, bars, public, write_json
+from .store import error_site, event, load, save
 
 NY = ZoneInfo("America/New_York")
 CASE = Case("equity_tilt", 2, stock_risk=3, cash_stocks=True, trim_stocks=True)
@@ -53,25 +54,57 @@ def stock_times(start, end):
         day += timedelta(days=1)
 
 
-def equity_frame(cache: Path, ticker: str, anchor: int, ts: int):
-    """Use the last completed cash session, never the new session's OHLC."""
-    day = local_day(ts)
-    raw = public(
+def daily_source(ticker, anchor, day):
+    # Use New York midnight as an exclusive upper bound, even if a vendor includes today's
+    # incomplete regular-session row during market hours.
+    return public(
         ticker,
         period1=(anchor - 540 * DAY) // 1000,
-        period2=(ts - STEP) // 1000 - 1,
+        period2=int(datetime.combine(day, time.min, NY).timestamp()),
         interval="1d",
         events="div,splits",
     )["chart"]["result"][0]
+
+
+def closed_history(raw, day):
+    """Discard only a suffix of non-completed sessions, never gaps in the input history."""
+    times = raw["timestamp"]
+    sessions = [open_ms(local_day(t * 1000)) // 1000 for t in times]
+    cutoff = open_ms(day) // 1000
+    keep = next((i for i, t in enumerate(sessions) if t >= cutoff), len(times))
+    if not keep or any(t < cutoff for t in sessions[keep:]):
+        raise ValueError("invalid session order")
+    quote = raw["indicators"]["quote"][0]
+    adjusted = raw["indicators"]["adjclose"][0]["adjclose"]
+    prices = {name: quote[name] for name in ("open", "high", "low", "close")}
+    if any(len(v) != len(times) for v in (*prices.values(), adjusted)):
+        raise ValueError("unaligned daily observations")
+    return {
+        **raw,
+        "timestamp": sessions[:keep],
+        "indicators": {
+            "quote": [{k: v[:keep] for k, v in prices.items()}],
+            "adjclose": [{"adjclose": adjusted[:keep]}],
+        },
+    }
+
+
+def validated_frame(cache, ticker, anchor, day, raw):
     if any(int(e["date"]) * 1000 >= anchor for e in raw.get("events", {}).get("splits", {}).values()):
         raise ValueError(f"{ticker} split needs review")
-    raw["timestamp"] = [open_ms(local_day(t * 1000)) // 1000 for t in raw["timestamp"]]
-    write_json(cache / f"{ticker}-daily.json", raw)
+    write_json(cache / f"{ticker}-daily.json", closed_history(raw, day))
     frame = adjusted_daily(cache, ticker)
-    frame = frame[frame.index < open_ms(day)]
+    # All scheduled observations in the calendar's coverage must be present.
+    first = max(local_day(frame.index[0]), date(min(HOLIDAYS), 1, 1))
+    known = [
+        open_ms(first + timedelta(days=i))
+        for i in range((day - first).days)
+        if market_day(first + timedelta(days=i))
+    ]
     if (
         len(frame) < 300
         or frame.index[-1] != open_ms(previous_day(day))
+        or list(frame.index[frame.index >= open_ms(first)]) != known
         or (frame.high < frame.low).any()
         or (frame.close.pct_change().abs().tail(20) > 0.60).any()
     ):
@@ -79,6 +112,43 @@ def equity_frame(cache: Path, ticker: str, anchor: int, ts: int):
     # Never use the latest partial bar. A placeholder schedules the shifted prior-close signal.
     frame.loc[open_ms(day)] = frame.iloc[-1]
     return frame
+
+
+def prepare_session(cache, anchor, now, tickers):
+    """Pre-validate prior closes before the open. This routine cannot place an order."""
+    try:
+        day = local_day(now)
+        opening = open_ms(day)
+        if not opening - 3 * STEP <= now < opening or not market_day(day):
+            return
+        for ticker in ("SOXX", *tickers):
+            path = cache / f"{ticker}-prior.json"
+            if path.exists() and load(path).get("opening") == opening:
+                continue
+            raw = daily_source(ticker, anchor, day)
+            validated_frame(cache, ticker, anchor, day, raw)
+            save(path, dict(opening=opening, anchor=anchor, captured=now, raw=closed_history(raw, day)))
+            event("prior-ready", ticker=ticker, opening=opening)
+    except Exception as error:
+        # An optional prefetch must not stop position checks or shadow settlements.
+        event("prior-unavailable", **error_site(error))
+
+
+def equity_frame(cache: Path, ticker: str, anchor: int, ts: int):
+    """Only a validated packet for this exact session and experiment can be reused."""
+    day = local_day(ts)
+    opening = open_ms(day)
+    path = cache / f"{ticker}-prior.json"
+    prior = load(path) if path.exists() else {}
+    if (
+        prior.get("opening") == opening
+        and prior.get("anchor") == anchor
+        and opening - 3 * STEP <= prior["captured"] < opening
+    ):
+        raw = prior["raw"]
+    else:
+        raw = daily_source(ticker, anchor, day)
+    return validated_frame(cache, ticker, anchor, day, raw)
 
 
 def stocks(cache, anchor, ts, tickers):
