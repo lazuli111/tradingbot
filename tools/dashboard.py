@@ -414,6 +414,9 @@ def growth_snapshot(cfg, now_ms, alert):
     for name in ("review", "issues"):
         for key, reason in data[name].items():
             alert("serious", f"{key} 暂停新增风险 · {reason}")
+    for symbol, fault in data.get("signal_faults", {}).items():
+        tip = "已过新仓窗口，不追单" if now_ms >= fault["ts"] + 180000 else "等待重试"
+        alert("serious", f"{symbol} 信号行情不可用，{tip}（{fault['attempts']} 次）")
     if data["halted"]:
         alert("critical", "USDT 策略回撤停机")
     metrics = {k:data[k] for k in ("initial", "equity", "day_open", "anchor", "heartbeat", "decisions")}

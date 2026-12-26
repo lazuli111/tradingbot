@@ -472,3 +472,139 @@ def test_one_leg_pending_after_restart_blocks_others(sim):
     e.reconcile()
     assert e.can_enter()
     assert len(api.stops) == 1
+
+
+def test_short_ack_verified_in_same_cycle_without_resending(sim, monkeypatch):
+    e, api, _ = sim
+    market = api.market
+
+    def ack_only(*args, **kwargs):
+        order = market(*args, **kwargs)
+        return {"clientOrderId": order["clientOrderId"]}
+
+    monkeypatch.setattr(api, "market", ack_only)
+    e.decide(NV, DECISION)
+    assert len(api.sent) == len(api.stops) == 1
+    assert not e.book["pending"] and e.book["owned"][NV]["protected"]
+
+
+def test_ack_not_yet_visible_never_creates_duplicate(sim, monkeypatch):
+    e, api, _ = sim
+    market = api.market
+
+    def invisible(*args, **kwargs):
+        market(*args, **kwargs)
+        api.ack.clear()
+        return {}
+
+    monkeypatch.setattr(api, "market", invisible)
+    e.decide(NV, DECISION)
+    e.reconcile()
+    assert NV in e.book["pending"] and not e.can_enter()
+    assert len(api.sent) == len(api.stops) == 1
+
+
+def test_short_query_keeps_uncertainty_and_protects_observed_position(sim, monkeypatch):
+    e, api, now = sim
+    market = api.market
+
+    def minimal(*args, **kwargs):
+        ack = market(*args, **kwargs)
+        api.ack[ack["clientOrderId"]] = {}
+        return {}
+
+    monkeypatch.setattr(api, "market", minimal)
+    e.decide(NV, DECISION)
+    assert NV in e.issues and NV in e.book["pending"]
+    now[0] += 65000
+    e.reconcile()
+    assert NV in e.book["review"] and not e.can_enter()
+    assert len(api.sent) == len(api.stops) == 1
+
+
+def test_data_failure_retries_survives_restart_and_never_chases_late_signal(sim, monkeypatch):
+    e, api, now = sim
+    calls = []
+
+    def failed(*args):
+        calls.append(1)
+        raise ValueError("private response must not be logged")
+
+    monkeypatch.setattr(engine, "stocks", failed)
+    snap = e.step()
+    assert snap["heartbeat"] == now[0] and not snap["issues"]
+    fault = snap["signal_faults"][NV]
+    assert fault["attempts"] == 1 and "private" not in str(fault)
+    assert not api.sent and NV not in e.book["seen"]
+    e = Engine(api, e.home, e.guard, e.halt)
+    now[0] += 5000
+    e.step()
+    assert len(calls) == 1
+    now[0] += 185000
+    second = e.step()["signal_faults"][NV]
+    assert second["attempts"] == 2 and second["retry_at"] == now[0] + STEP
+    monkeypatch.setattr(engine, "stocks", lambda *args: {"NVDA": DECISION})
+    now[0] += STEP
+    assert not e.step()["signal_faults"]
+    assert e.book["seen"][NV] == TS and not api.sent
+
+
+def test_feed_failure_allows_protection_and_other_decisions(sim, monkeypatch):
+    e, api, now = sim
+    e.decide(NV, DECISION)
+    api.stops.clear()
+    ts = ms("2026-12-23 16:00")
+    now[0] = ts + 3000
+
+    def data(cache, anchor, s, when):
+        if s == "BTC":
+            raise TimeoutError()
+        return dict(ts=when, side=1, distance=10, scale=1.0, close=100)
+
+    monkeypatch.setattr(engine, "crypto", data)
+    snapshot = e.step()
+    assert set(snapshot["signal_faults"]) == {BTC}
+    assert set(snapshot["positions"]) == {NV, "SOLUSDT"} and len(api.stops) == 2
+    assert all(p["protected"] for p in snapshot["positions"].values())
+    api.active[NV]["markPrice"] = "89"
+    now[0] += 6000
+    assert NV not in e.step()["positions"]
+    assert api.sent[-1][0] == NV and api.sent[-1][3]
+
+
+def test_feed_recovers_inside_window_exactly_once(sim, monkeypatch):
+    e, api, now = sim
+    responses = iter([None, {"NVDA": DECISION}])
+
+    def fleeting(*args):
+        result = next(responses)
+        if result is None:
+            raise ValueError()
+        return result
+
+    monkeypatch.setattr(engine, "stocks", fleeting)
+    e.step()
+    now[0] += 16_000
+    assert not e.step()["signal_faults"]
+    now[0] += 16_000
+    e.step()
+    assert len(api.sent) == len(api.stops) == 1
+
+
+def test_persistent_bad_equity_feed_never_prevents_crypto_refresh(sim, monkeypatch):
+    e, api, now = sim
+
+    def bad(*args):
+        raise ValueError("invalid adjusted price")
+
+    monkeypatch.setattr(engine, "stocks", bad)
+    monkeypatch.setattr(
+        engine, "crypto", lambda cache, a, s, ts: dict(ts=ts, side=1, distance=10, scale=1.0, close=100)
+    )
+    for stamp in range(TS + 3000, TS + 10 * 3600_000, STEP):
+        now[0] = stamp
+        snap = e.step()
+        assert snap["heartbeat"] == stamp and NV in snap["signal_faults"]
+    assert set(api.active) == {BTC, "SOLUSDT"}
+    assert len(api.sent) == 2 and len(api.stops) == 2
+    assert e.book["seen"][BTC] == ms("2026-12-24 00:00")

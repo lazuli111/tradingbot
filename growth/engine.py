@@ -12,11 +12,12 @@ from experiments.ai_usdt import BAR, DAY, STEP
 
 from .exchange import DemoError, LEVERAGE, PREFIX, clock, configured, matches_position, positive
 from .guard import guard_state
-from .signals import crypto, local_day, market_day, open_ms, quantity, stocks
-from .store import GUARD, HALT, HOME, event, load, save
+from .signals import crypto, local_day, market_day, open_ms, prepare_session, quantity, stocks
+from .store import GUARD, HALT, HOME, error_site, event, load, save
 
 TERMINAL = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
 ENTRY_WINDOW_MS = 180_000
+RECEIPT_FIELDS = {"symbol", "clientOrderId", "side", "status", "executedQty", "avgPrice"}
 
 
 def new_book(capital, peak, anchor):
@@ -99,6 +100,8 @@ class Engine:
         self.normal = self.algo = []
         self.issues = {}
         self.last_rules = 0
+        self.prepare_after = 0
+        b.setdefault("signal_faults", {})
 
     def save(self):
         save(self.file, self.book)
@@ -208,8 +211,14 @@ class Engine:
                         return
                 self.review(s, f"{reason} rejected {exc.code}")
             raise
-        self.confirm(s, order)
-        self.refresh()
+        if not isinstance(order, dict) or not RECEIPT_FIELDS <= order.keys():
+            # An acknowledgement can arrive without a fill. Query the original ID before
+            # waiting for another cycle. Never infer a fill or submit another market order.
+            event("order-lookup", symbol=s, reason="incomplete receipt")
+            self.resolve()
+        else:
+            self.confirm(s, order)
+            self.refresh()
         if entering and s in b["owned"] and s not in self.positions:
             for delay in (0.2, 0.5, 0.8):
                 time.sleep(delay)
@@ -255,6 +264,11 @@ class Engine:
         for s, req in list(self.book["pending"].items()):
             try:
                 response = self.api.get("v1/order", symbol=s, origClientOrderId=req["cid"])
+                if not isinstance(response, dict) or not RECEIPT_FIELDS <= response.keys():
+                    self.issues[s] = "incomplete order query"
+                    if clock() - req["ts"] > 60_000:
+                        self.review(s, "incomplete order query")
+                    continue
                 self.confirm(s, response)
             except DemoError as e:
                 if e.code != -2013:
@@ -441,6 +455,44 @@ class Engine:
             since = end
         b["previous_sync"] = b["last_sync"] = ts
 
+    def read_signal(self, s, now):
+        """Only isolate public data errors here. Order and risk failures still propagate."""
+        b = self.book
+        faults = b["signal_faults"]
+        prev = faults.get(s, {})
+        ts = 0
+        try:
+            if s == "NVDAUSDT":
+                day = local_day(now)
+                if not market_day(day):
+                    return None
+                ts = open_ms(day) + STEP
+            else:
+                ts = now // BAR * BAR
+            if ts < b["anchor"] or ts <= b["seen"].get(s, 0) or now < ts + 2000:
+                return None
+            if prev.get("ts") == ts and now < prev["retry_at"]:
+                return None
+            cache = self.home / "market"
+            decision = (
+                stocks(cache, b["anchor"], ts, ("NVDA",))["NVDA"]
+                if s == "NVDAUSDT"
+                else crypto(cache, b["anchor"], s[:-4], ts)
+            )
+            if decision["ts"] != ts:
+                raise ValueError("unexpected signal time")
+        except Exception as exc:
+            count = prev["attempts"] + 1 if prev.get("ts") == ts else 1
+            failed_at = clock()
+            delay = 15_000 if failed_at < ts + ENTRY_WINDOW_MS else 300_000
+            faults[s] = dict(ts=ts, attempts=count, retry_at=failed_at + delay, **error_site(exc))
+            if count == 1 or count % 12 == 0:
+                event("signal-unavailable", symbol=s, **faults[s])
+            return None
+        if faults.pop(s, None):
+            event("signal-recovered", symbol=s, ts=ts, attempts=prev["attempts"])
+        return decision
+
     def step(self):
         self.issues = {}
         now = clock()
@@ -458,26 +510,17 @@ class Engine:
                 self.last_rules = now
         if now >= b["anchor"] and not b["halted"]:
             for s in LEVERAGE:
-                if s == "NVDAUSDT":
-                    day = local_day(now)
-                    if not market_day(day):
-                        continue
-                    ts = open_ms(day) + STEP
-                else:
-                    ts = now // BAR * BAR
-                if ts < b["anchor"] or ts <= b["seen"].get(s, 0) or now < ts + 2000:
+                decision = self.read_signal(s, now)
+                if decision is None:
                     continue
-                cache = self.home / "market"
-                decision = (
-                    stocks(cache, b["anchor"], ts, ("NVDA",))["NVDA"]
-                    if s == "NVDAUSDT"
-                    else crypto(cache, b["anchor"], s[:-4], ts)
-                )
-                if now - ts < ENTRY_WINDOW_MS:
+                if now - decision["ts"] < ENTRY_WINDOW_MS:
                     if not configured(self.api.settings()):
                         self.issues["settings"] = "verify leverage and margin mode"
                     self.rules = self.api.rules()
                 self.decide(s, decision)
+            if now >= self.prepare_after:
+                self.prepare_after = now + 60_000
+                prepare_session(self.home / "market", b["anchor"], now, ("NVDA",))
         try:
             self.fills(clock())
         except Exception as exc:
@@ -515,6 +558,7 @@ class Engine:
                     "halted",
                     "heartbeat",
                     "decisions",
+                    "signal_faults",
                     "last",
                     "review",
                 )

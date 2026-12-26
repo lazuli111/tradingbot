@@ -161,6 +161,9 @@ def test_growth_mode_uses_its_own_forward_projection(env):
     assert snap["fills"][0]["symbol"]=="NVDA"
     assert snap["growth"]["equity"]==1150
     assert not any("K 线" in a["text"] for a in snap["alerts"])
+    info["signal_faults"] = {"NVDAUSDT": dict(ts=NOW-H, attempts=3)}
+    (data/"growth"/"dashboard.json").write_text(json.dumps(info),encoding="utf-8")
+    assert any("NVDAUSDT 信号行情不可用，已过新仓窗口" in a["text"] for a in env.snapshot()["alerts"])
     ref["anchor"] += 1
     (data/"growth_ref"/"latest.json").write_text(json.dumps(ref),encoding="utf-8")
     assert env.snapshot()["growth"]["reference"] is None
