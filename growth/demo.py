@@ -13,7 +13,7 @@ from experiments.ai_usdt import STEP
 from .engine import Engine, new_book
 from .exchange import Demo, LEVERAGE, PREFIX, clock, configured, require_empty
 from .guard import guard_state
-from .store import DATA, GUARD, HALT, HOME, REF, ROOT, event, exclusive, load, save
+from .store import DATA, GUARD, HALT, HOME, REF, ROOT, error_site, event, exclusive, load, save
 
 ENV = ROOT / ".env"
 
@@ -118,7 +118,7 @@ def run():
             prev, last_ok, retry = health, clock(), 0
         except Exception as error:
             retry += 1
-            event("cycle-error", error=type(error).__name__, code=getattr(error, "code", None), retry=retry)
+            event("cycle-error", **error_site(error), code=getattr(error, "code", None), retry=retry)
             if retry >= 6:
                 raise SystemExit(1) from None
         # Normal checks every 15 s. Wake just after bar boundaries, even after a slow check.

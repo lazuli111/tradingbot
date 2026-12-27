@@ -9,7 +9,7 @@ from pathlib import Path
 
 from experiments.ai_usdt import DAY, STEP, market, run
 from tools.ai_shadow import HOURLY, TICKERS, bars, funding, public, server_now, source_hash
-from .signals import CASE, stock_times, stocks
+from .signals import CASE, prepare_session, stock_times, stocks
 from .store import REF, event, exclusive, load, save
 
 
@@ -126,7 +126,9 @@ def main():
     with exclusive(REF / "shadow.lock"):
         while True:
             try:
-                update(REF, server_now())
+                now = server_now()
+                update(REF, now)
+                prepare_session(REF / "market", load(REF / "plan.json")["anchor"], now, ("NVDA", "SNDK"))
                 # Recheck 40 s after each 5-minute boundary.
                 time.sleep(300 - (time.time() - 40) % 300)
             except Exception as exc:

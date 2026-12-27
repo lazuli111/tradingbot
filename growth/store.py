@@ -51,5 +51,17 @@ def utc():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def error_site(error):
+    """Identify the failing operation without logging a URL, request, response or credential."""
+    tb = error.__traceback__
+    while tb and tb.tb_next:
+        tb = tb.tb_next
+    if not tb:
+        return dict(error=type(error).__name__, site="unknown")
+    code = tb.tb_frame.f_code
+    site = f"{Path(code.co_filename).name}:{code.co_name}:{tb.tb_lineno}"
+    return dict(error=type(error).__name__, site=site)
+
+
 def event(kind, **details):
     print(utc(), kind, json.dumps(details, ensure_ascii=False, allow_nan=False), flush=True)
